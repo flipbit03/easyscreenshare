@@ -10,8 +10,8 @@
     "package": "electron-forge package",
     "make": "electron-forge make",
     "check": "tsc --noEmit",
-    "build:probe": "node scripts/build-probe.mjs",
-    "make:win": "node scripts/build-probe.mjs && electron-forge package --platform=win32 --arch=x64 && electron-builder --prepackaged out/easyscreenshare-win32-x64 --win portable",
+    "build:probe": "cargo build --release --locked --target x86_64-pc-windows-gnu --manifest-path native/probe/Cargo.toml",
+    "make:win": "pnpm run build:probe && electron-forge package --platform=win32 --arch=x64 && electron-builder --prepackaged out/easyscreenshare-win32-x64 --win portable",
     "make:linux": "electron-forge package --platform=linux --arch=x64 && electron-builder --prepackaged out/easyscreenshare-linux-x64 --linux appimage"
   },
   "devDependencies": {

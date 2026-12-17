@@ -1,7 +1,8 @@
 # Wraps the Forge-packaged win32 output into ONE portable .exe (no installer).
 # Used with --prepackaged, so Forge remains the packager; this only makes the
 # single-file artifact. signAndEditExecutable=false keeps the build wine-free
-# on Linux/WSL (stock Electron icon/metadata until CI builds on Windows).
+# on Linux, where both CI release builds run (so: stock Electron icon/metadata;
+# setting them would need rcedit, i.e. wine or a Windows runner).
 appId: com.flipbit03.easyscreenshare
 productName: easyscreenshare
 directories:

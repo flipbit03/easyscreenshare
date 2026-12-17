@@ -1,8 +1,9 @@
-// Client for ess-probe.exe (native/probe/Probe.cs), the Windows process
-// probe behind the per-app audio mixer. The app starts it once per share and
-// sends one request per stdin line, getting one JSON line back:
-//   snap           → ProbeSnapshot
-//   window <b64>   → {Id,ProcessName} for the main window with that UTF-8 title, or null
+// Client for ess-probe.exe (native/probe, Rust), the Windows process probe
+// behind the per-app audio mixer. The app starts it once per share and sends
+// one request per stdin line, getting one JSON line back:
+//   snap              → ProbeSnapshot
+//   window "<title>"  → {Id,ProcessName} for the main window with exactly
+//                       that title (JSON string), or null
 // The probe runs at below-normal priority and exits on stdin EOF. Here it is
 // stopped after a quiet spell, so it only lives while a share is polling.
 // Pure Node: no Electron imports.
@@ -40,8 +41,11 @@ export class ProcessProbe {
 
   /** Owning process of the window whose main-window title matches exactly. */
   async windowByTitle(title: string): Promise<{ pid: number; exe: string } | null> {
-    const b64 = Buffer.from(title, "utf8").toString("base64");
-    const r = (await this.request(`window ${b64}`)) as { Id?: number; ProcessName?: string } | null;
+    // JSON.stringify escapes newlines: the request stays one line.
+    const r = (await this.request(`window ${JSON.stringify(title)}`)) as {
+      Id?: number;
+      ProcessName?: string;
+    } | null;
     return r?.Id ? { pid: Number(r.Id), exe: String(r.ProcessName ?? "") } : null;
   }
 

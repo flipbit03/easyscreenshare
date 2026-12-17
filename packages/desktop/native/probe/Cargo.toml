@@ -1,0 +1,31 @@
+[package]
+name = "ess-probe"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Windows process probe for the easyscreenshare desktop audio mixer"
+
+# Standalone, NOT a member of the repo's server workspace: the server's
+# Docker build only copies packages/server, and an unknown member there
+# would break it.
+[workspace]
+
+[target.'cfg(windows)'.dependencies]
+serde_json = "1"
+windows = { version = "0.101", features = [
+  "Win32_Foundation",
+  "Win32_Media_Audio",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Variant",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Threading",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

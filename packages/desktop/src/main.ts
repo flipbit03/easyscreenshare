@@ -145,12 +145,12 @@ function main() {
   };
 
   // ---------- process helpers (Windows) ----------
-  /** Windows process probe (native/probe/Probe.cs, bundled into the
-   * Windows build's resources): started once per share, not per poll. */
+  /** Windows process probe (native/probe, Rust; bundled into the Windows
+   * build's resources): started once per share, not per poll. */
   const probe = new ProcessProbe({
     exe: app.isPackaged
       ? path.join(process.resourcesPath, "ess-probe.exe")
-      : path.join(app.getAppPath(), "native", "probe", "bin", "ess-probe.exe"),
+      : path.join(app.getAppPath(), "native", "probe", "target", "x86_64-pc-windows-gnu", "release", "ess-probe.exe"),
   });
   app.on("will-quit", () => probe.dispose());
   /** Debounces windowless owners folding over apps; reset per share. */
