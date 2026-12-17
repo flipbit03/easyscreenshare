@@ -48,15 +48,39 @@ export class AppAudioMixer {
 
   /** Sequentially captures every root. Individual failures are skipped —
    * a rare uncapturable app must not sink the whole share. */
-  async addAll(roots: AudioRoot[]): Promise<number> {
+  addAll(roots: AudioRoot[]): Promise<number> {
+    return this.serial(() => this.addAllNow(roots));
+  }
+
+  /** Applies a poll's diff (remove, then add). Serialized with addAll: each
+   * capture arms main's single one-shot pid slot before its getDisplayMedia,
+   * so two overlapping batches could capture the wrong app or one app twice. */
+  sync(diff: { add: AudioRoot[]; remove: number[] }): Promise<number> {
+    return this.serial(async () => {
+      for (const pid of diff.remove) this.remove(pid);
+      return this.addAllNow(diff.add);
+    });
+  }
+
+  private queue: Promise<unknown> = Promise.resolve();
+  private serial<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(fn, fn);
+    this.queue = run.catch(() => {});
+    return run;
+  }
+
+  private stopped = false;
+
+  private async addAllNow(roots: AudioRoot[]): Promise<number> {
     let ok = 0;
     for (const root of roots) {
+      if (this.stopped) break;
       if (await this.add(root)) ok++;
     }
     return ok;
   }
 
-  async add(root: AudioRoot): Promise<boolean> {
+  private async add(root: AudioRoot): Promise<boolean> {
     if (this.channels.has(root.pid)) return true;
     try {
       await this.ess.armAudio(root.pid);
@@ -66,6 +90,11 @@ export class AppAudioMixer {
       } as DisplayMediaStreamOptions);
       for (const t of stream.getVideoTracks()) t.stop();
       const audioTracks = stream.getAudioTracks();
+      if (this.stopped) {
+        // Share ended while this capture was opening: don't leak it.
+        for (const t of audioTracks) t.stop();
+        return false;
+      }
       if (!audioTracks.length) {
         this.failed.set(root.pid, root.name);
         return false;
@@ -102,12 +131,8 @@ export class AppAudioMixer {
     }
   }
 
-  async sync(diff: { add: AudioRoot[]; remove: number[] }) {
-    for (const pid of diff.remove) this.remove(pid);
-    await this.addAll(diff.add);
-  }
-
   stop() {
+    this.stopped = true;
     for (const pid of [...this.channels.keys()]) this.remove(pid);
     void this.ctx.close();
   }
