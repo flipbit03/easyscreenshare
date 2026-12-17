@@ -1,10 +1,12 @@
 // easyscreenshare desktop — tray-resident publisher shell.
 //
-// Audio routing (all zero-native-code, field-informed by S1):
+// Audio routing (field-informed by S1; on Windows, process/window/audio-
+// session lookups come from the bundled ess-probe.exe — see probe.ts):
 //   - window share → ONLY that app's audio: single include-mode capture
 //     (applicationLoopback:<pid> — S1 CONFIRMED).
-//   - screen share → per-app MIXER: one include-mode capture per windowed
-//     process-tree root, mixed in the renderer via Web Audio. Exclusions
+//   - screen share → per-app MIXER: one include-mode capture per process-
+//     tree root (windowed apps + audio-session owners, see audioRoots.ts),
+//     mixed in the renderer via Web Audio. Exclusions
 //     (Discord by default) are gain nodes at zero — instant toggles, and
 //     apps appearing mid-stream get wired into the live graph. Chromium has
 //     NO exclude-arbitrary-app device id (verified against Chromium source),
@@ -22,9 +24,10 @@ import {
   shell,
   Tray,
 } from "electron";
-import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { type AudioRoot, computeAudioRoots, FoldTracker, SESSION_ACTIVE } from "./audioRoots";
+import { ProcessProbe } from "./probe";
 
 declare const PICKER_VITE_DEV_SERVER_URL: string | undefined;
 declare const PICKER_VITE_NAME: string;
@@ -32,19 +35,6 @@ declare const PICKER_VITE_NAME: string;
 const SERVER_URL = process.env.ESS_SERVER ?? "https://easyscreenshare.flipbit03.com";
 /** Normalized (lowercase, no .exe) names muted by the Discord toggle. */
 const DISCORD_APPS = ["discord", "discordptb", "discordcanary"];
-/** Shell/system window hosts: never audio roots, and never counted as a
- * windowed ancestor. explorer is the ancestor of most desktop apps — letting
- * it count folded every app into one "explorer" tree capture whenever a File
- * Explorer window was open (field-hit: League of Legends, three levels deep,
- * went silent while Spotify, a direct explorer child, kept mixing). */
-const SHELL_HOSTS = new Set([
-  "explorer",
-  "svchost",
-  "applicationframehost",
-  "sihost",
-  "taskhostw",
-  "dwm",
-]);
 
 type AudioPresetName = "voice" | "balanced" | "music";
 type VideoModeName = "motion" | "text";
@@ -59,11 +49,6 @@ interface Settings {
   notifyJoins: boolean;
   /** Capture audio at all (picker checkbox, applies to the next share). */
   shareAudio: boolean;
-}
-
-export interface AudioRoot {
-  pid: number;
-  name: string; // normalized: lowercase, no extension
 }
 
 app.setName("easyscreenshare");
@@ -160,23 +145,16 @@ function main() {
   };
 
   // ---------- process helpers (Windows) ----------
-  const psJson = (cmd: string): Promise<unknown> =>
-    new Promise((resolve) => {
-      if (process.platform !== "win32") return resolve(null);
-      execFile(
-        "powershell.exe",
-        ["-NoProfile", "-NonInteractive", "-Command", cmd],
-        { timeout: 8000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 },
-        (err, stdout) => {
-          if (err || !stdout.trim()) return resolve(null);
-          try {
-            resolve(JSON.parse(stdout));
-          } catch {
-            resolve(null);
-          }
-        },
-      );
-    });
+  /** Windows process probe (native/probe, Rust; bundled into the Windows
+   * build's resources): started once per share, not per poll. */
+  const probe = new ProcessProbe({
+    exe: app.isPackaged
+      ? path.join(process.resourcesPath, "ess-probe.exe")
+      : path.join(app.getAppPath(), "native", "probe", "target", "x86_64-pc-windows-gnu", "release", "ess-probe.exe"),
+  });
+  app.on("will-quit", () => probe.dispose());
+  /** Debounces windowless owners folding over apps; reset per share. */
+  let foldTracker = new FoldTracker();
 
   const asArray = (v: unknown): Record<string, unknown>[] =>
     v == null
@@ -187,62 +165,39 @@ function main() {
 
   const normName = (s: string) => s.toLowerCase().replace(/\.exe$/, "");
 
-  /** Windowed process-tree ROOTS: every process with a real window whose
-   * ancestors have no window of their own. Capturing each root's tree
-   * (applicationLoopback includes descendants) covers browsers' audio
-   * subprocesses; silent apps just contribute zeros to the mix. */
-  const listAudioRoots = async (): Promise<AudioRoot[]> => {
-    const data = (await psJson(
-      `$p = Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name; ` +
-        `$w = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -ExpandProperty Id; ` +
-        `@{procs=$p; windowed=$w} | ConvertTo-Json -Depth 4 -Compress`,
-    )) as { procs?: unknown; windowed?: unknown } | null;
-    if (!data) return [];
+  /** Process-tree roots for the per-app mixer: see audioRoots.ts for the
+   * selection rules. null = the snapshot failed (not "no apps"). */
+  const listAudioRoots = async (): Promise<AudioRoot[] | null> => {
+    if (process.platform !== "win32") return [];
+    const data = await probe.snapshot();
+    if (!data) return null;
     const procs = asArray(data.procs).map((r) => ({
       pid: Number(r.ProcessId),
       ppid: Number(r.ParentProcessId),
+      created: Number(r.Created) || 0,
       name: normName(String(r.Name ?? "")),
     }));
-    const byPid = new Map(procs.map((p) => [p.pid, p]));
-    const windowed = new Set(
-      (Array.isArray(data.windowed) ? data.windowed : [data.windowed]).map(Number),
-    );
-    const hasWindowedAncestor = (pid: number): boolean => {
-      let cur = byPid.get(pid)?.ppid;
-      const seen = new Set<number>();
-      while (cur && byPid.has(cur) && !seen.has(cur)) {
-        const node = byPid.get(cur)!;
-        if (windowed.has(cur) && !SHELL_HOSTS.has(node.name)) return true;
-        seen.add(cur);
-        cur = node.ppid;
-      }
-      return false;
-    };
-    const roots: AudioRoot[] = [];
-    for (const p of procs) {
-      if (!windowed.has(p.pid)) continue;
-      if (SHELL_HOSTS.has(p.name)) continue;
-      if (hasWindowedAncestor(p.pid)) continue;
-      if (p.pid === process.pid) continue;
-      if (p.name === "easyscreenshare") continue; // never capture ourselves
-      roots.push({ pid: p.pid, name: p.name });
+    const list = (v: unknown): unknown[] => (v == null ? [] : Array.isArray(v) ? v : [v]);
+    const windowed = new Set(list(data.windowed).map(Number));
+    const sessions = new Map<number, number>();
+    for (const entry of list(data.audible)) {
+      const [pid, state] = String(entry).split(":").map(Number);
+      if (!pid || Number.isNaN(state)) continue;
+      if (sessions.get(pid) !== SESSION_ACTIVE) sessions.set(pid, state);
     }
-    return roots;
+    return computeAudioRoots({
+      procs,
+      windowed,
+      audible: new Set(sessions.keys()),
+      foldable: foldTracker.update(sessions),
+      excluded: new Set(settings.excludedApps),
+      selfPid: process.pid,
+    });
   };
 
   /** Owning process of a shared window, resolved by its title. */
-  const windowProcessByTitle = async (
-    title: string,
-  ): Promise<{ pid: number; exe: string } | null> => {
-    const esc = title.replace(/'/g, "''");
-    const rows = asArray(
-      await psJson(
-        `Get-Process | Where-Object { $_.MainWindowTitle -eq '${esc}' } | Select-Object Id,ProcessName | ConvertTo-Json`,
-      ),
-    );
-    if (!rows.length) return null;
-    return { pid: Number(rows[0].Id), exe: String(rows[0].ProcessName) };
-  };
+  const windowProcessByTitle = (title: string): Promise<{ pid: number; exe: string } | null> =>
+    process.platform === "win32" ? probe.windowByTitle(title) : Promise.resolve(null);
 
   // ---------- audio arming ----------
   const armForChoice = async (): Promise<{
@@ -280,7 +235,10 @@ function main() {
     }
     // Screen share → per-app mixer.
     baseAudio = undefined; // mixer supplies the track; main gDM is video-only
-    lastRoots = await listAudioRoots();
+    foldTracker = new FoldTracker();
+    // One retry: a failed first snapshot would start the share on plain
+    // system loopback (no per-app mixing, Discord audible).
+    lastRoots = (await listAudioRoots()) ?? (await listAudioRoots()) ?? [];
     mixerActive = true;
     return { mixer: true, roots: lastRoots, excludedApps: settings.excludedApps };
   };
@@ -304,33 +262,42 @@ function main() {
     });
   };
 
+  /** One poll: resync the mixer's roots, or re-resolve a window share's
+   * app. Never stacks behind a slow probe. */
+  let polling = false;
+  const pollOnce = async () => {
+    if (polling || !live || !chosenSource) return;
+    polling = true;
+    try {
+      if (mixerActive) {
+        const now = await listAudioRoots();
+        if (!now) return; // keep the live captures; retry next tick
+        const nowPids = new Set(now.map((r) => r.pid));
+        const prevPids = new Set(lastRoots.map((r) => r.pid));
+        const add = now.filter((r) => !prevPids.has(r.pid));
+        const remove = [...prevPids].filter((p) => !nowPids.has(p));
+        if (add.length || remove.length) {
+          lastRoots = now;
+          win?.webContents.send("audio:mixer-sync", { add, remove });
+          updateTray(); // exclusions submenu follows the live app list
+        }
+      } else if (appTarget && chosenSource) {
+        const again = await windowProcessByTitle(chosenSource.name);
+        if (again && again.pid !== appTarget.pid) {
+          appTarget = again;
+          baseAudio = { id: `applicationLoopback:${again.pid}`, name: "App audio" };
+          win?.webContents.send("audio:rearm");
+        }
+      }
+    } finally {
+      polling = false;
+    }
+  };
+
   const startPolling = () => {
     stopPolling();
     if (process.platform !== "win32") return;
-    pollTimer = setInterval(() => {
-      void (async () => {
-        if (!live || !chosenSource) return;
-        if (mixerActive) {
-          const now = await listAudioRoots();
-          const nowPids = new Set(now.map((r) => r.pid));
-          const prevPids = new Set(lastRoots.map((r) => r.pid));
-          const add = now.filter((r) => !prevPids.has(r.pid));
-          const remove = [...prevPids].filter((p) => !nowPids.has(p));
-          if (add.length || remove.length) {
-            lastRoots = now;
-            win?.webContents.send("audio:mixer-sync", { add, remove });
-            updateTray(); // exclusions submenu follows the live app list
-          }
-        } else if (appTarget && chosenSource) {
-          const again = await windowProcessByTitle(chosenSource.name);
-          if (again && again.pid !== appTarget.pid) {
-            appTarget = again;
-            baseAudio = { id: `applicationLoopback:${again.pid}`, name: "App audio" };
-            win?.webContents.send("audio:rearm");
-          }
-        }
-      })();
-    }, 5000);
+    pollTimer = setInterval(() => void pollOnce(), 5000);
   };
   const stopPolling = () => {
     if (pollTimer) clearInterval(pollTimer);
@@ -378,8 +345,10 @@ function main() {
     );
     if (excluded) settings.excludedApps.push(...setNames);
     saveSettings();
-    if (live && mixerActive)
+    if (live && mixerActive) {
       win?.webContents.send("audio:exclude-set", settings.excludedApps);
+      void pollOnce(); // folding depends on mutes: regroup now, not in ≤5s
+    }
     updateTray();
   };
 
@@ -392,16 +361,19 @@ function main() {
         click: (item) => setAppExcluded("discord", item.checked),
       },
     ];
-    const others = lastRoots.filter(
-      (r) => !DISCORD_APPS.includes(r.name) && r.name !== "explorer",
-    );
+    // Live roots, plus anything muted that isn't a root right now (e.g. a
+    // muted voice owner no longer folded over its game), so a mute can
+    // always be undone.
+    const others = [
+      ...new Set([...lastRoots.map((r) => r.name), ...settings.excludedApps]),
+    ].filter((n) => !DISCORD_APPS.includes(n) && n !== "explorer");
     if (others.length) items.push({ type: "separator" });
-    for (const r of others) {
+    for (const name of others) {
       items.push({
-        label: `Mute ${r.name}`,
+        label: `Mute ${name}`,
         type: "checkbox",
-        checked: settings.excludedApps.includes(r.name),
-        click: (item) => setAppExcluded(r.name, item.checked),
+        checked: settings.excludedApps.includes(name),
+        click: (item) => setAppExcluded(name, item.checked),
       });
     }
     return items;

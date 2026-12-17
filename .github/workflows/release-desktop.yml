@@ -20,7 +20,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
+          # Both build on Linux: electron-builder makes the Windows portable
+          # .exe wine-free, and ess-probe.exe (native/probe, Rust) is
+          # cross-compiled with the MinGW toolchain.
+          - os: ubuntu-latest
             platform: windows
             make: make:win
             glob: "*.exe"
@@ -63,6 +66,18 @@ jobs:
         shell: bash
         run: |
           node -e "const f='packages/desktop/package.json';const fs=require('fs');const p=JSON.parse(fs.readFileSync(f));p.version='${{ steps.ver.outputs.num }}';fs.writeFileSync(f,JSON.stringify(p,null,2)+'\n')"
+
+      - name: Windows probe toolchain (Rust target + MinGW linker)
+        if: matrix.platform == 'windows'
+        run: |
+          rustup target add x86_64-pc-windows-gnu
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq mingw-w64
+
+      - uses: Swatinem/rust-cache@v2
+        if: matrix.platform == 'windows'
+        with:
+          workspaces: packages/desktop/native/probe
 
       - run: pnpm --filter @easyscreenshare/core build
 
